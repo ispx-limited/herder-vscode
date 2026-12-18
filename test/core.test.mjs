@@ -40,7 +40,19 @@ test("tsStringContext completes canonical names", () => {
 const KINDS = [
   { kind: "MappingProfile", apiVersion: "mapping.herder.io/v1alpha1", domain: "mapping", schema: "mappingprofile.schema.json" },
   { kind: "TelemetryProfile", apiVersion: "telemetry.herder.io/v1alpha1", domain: "telemetry", schema: "telemetryprofile.schema.json" },
+  { kind: "EnrichmentRule", apiVersion: "telemetry.herder.io/v1alpha1", domain: "telemetry_enrichment", schema: "enrichmentrule.schema.json" },
 ];
+
+test("yamlDomains routes by apiVersion and kind, not apiVersion alone", () => {
+  const buffer = [
+    "apiVersion: telemetry.herder.io/v1alpha1",
+    "kind: EnrichmentRule",
+    "---",
+    "apiVersion: telemetry.herder.io/v1alpha1",
+    "kind: TelemetryProfile",
+  ].join("\n");
+  assert.deepEqual(yamlDomains(buffer, KINDS), ["telemetry_enrichment", "telemetry"]);
+});
 
 test("yamlDomains routes a multi-document mixed-kind buffer to each domain once", () => {
   const buffer = [
@@ -134,4 +146,64 @@ test("decode errors anchor relative to the doc's spec block", async () => {
   const msg = 'doc 0: TelemetryProfile "router-deviceinfo" decode error: yaml: unmarshal errors:\n  line 3: field name not found in type telemetry.ProfileParameter';
   assert.equal(decodeErrorLine(buf, msg), 8);
   assert.equal(decodeErrorLine(buf, "doc 0: yaml: line 8: found unexpected end of stream"), null);
+});
+
+// Numbering as the live validator reports it: a leading comment block
+// before the first `---` is not a document, a comment-only document
+// between separators is.
+test("yamlDocuments numbers documents the way the validator does", async () => {
+  const { yamlDocuments } = await import("../out/core.js");
+  const lead = ["# header", "---", "a: 1", "---", "b: 2"].join("\n");
+  assert.deepEqual(yamlDocuments(lead).map((d) => d.firstLine), [2, 4]);
+  const mid = ["a: 1", "---", "# only a comment", "---", "b: 2"].join("\n");
+  assert.deepEqual(yamlDocuments(mid).map((d) => d.firstLine), [0, 2, 4]);
+  assert.equal(yamlDocuments("# just a comment").length, 1);
+});
+
+test("decode errors anchor in the right document after a leading separator", async () => {
+  const { decodeErrorLine } = await import("../out/core.js");
+  const buf = [
+    "# header comment only",
+    "---",
+    "apiVersion: telemetry.herder.io/v1alpha1",
+    "kind: TelemetryProfile",
+    "metadata:",
+    "  name: t-one",
+    "spec:",
+    "  priority: 10",
+    "---",
+    "apiVersion: telemetry.herder.io/v1alpha1",
+    "kind: TelemetryProfile",
+    "metadata:",
+    "  name: t-two",
+    "spec:",
+    "  priority: 10",
+    "  bogusField: 1",
+  ].join("\n");
+  const msg = 'doc 1: TelemetryProfile "t-two" decode error: yaml: unmarshal errors:\n  line 2: field bogusField not found in type telemetry.ProfileConfig';
+  assert.equal(decodeErrorLine(buf, msg), 16);
+});
+
+test("issuesForDomain drops another domain's undeclared documents only", async () => {
+  const { documentDomains, issuesForDomain } = await import("../out/core.js");
+  const buffer = [
+    "apiVersion: mapping.herder.io/v1alpha1",
+    "kind: MappingProfile",
+    "---",
+    "apiVersion: telemetry.herder.io/v1alpha1",
+    "kind: TelemetryProfile",
+  ].join("\n");
+  const domains = documentDomains(buffer, KINDS);
+  assert.deepEqual(domains, ["mapping", "telemetry"]);
+  const issue = (message, scope = "current_file") => ({ scope, file: "a.yaml", message, line: null, column: null });
+  const fromMappingCall = [
+    issue("doc 1: kind TelemetryProfile belongs to domain telemetry, which this source does not declare"),
+    issue('doc 0: MappingProfile "x" validation: priority must be set'),
+    issue("doc 1: something", "other_file"),
+    issue("bundle-level problem"),
+  ];
+  assert.deepEqual(
+    issuesForDomain(fromMappingCall, "mapping", domains).map((i) => i.message),
+    ['doc 0: MappingProfile "x" validation: priority must be set', "doc 1: something", "bundle-level problem"],
+  );
 });

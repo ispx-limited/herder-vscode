@@ -78,11 +78,9 @@ export interface KindMeta {
 // appearance. A multi-document file of mixed kinds validates once per
 // distinct domain; the caller merges diagnostics.
 export function yamlDomains(buffer: string, kinds: KindMeta[]): string[] {
-  const byApiVersion = new Map(kinds.map((k) => [k.apiVersion, k.domain]));
   const out: string[] = [];
-  for (const m of buffer.matchAll(/^apiVersion:\s*["']?([^\s"']+)/gm)) {
-    const domain = byApiVersion.get(m[1]);
-    if (domain && !out.includes(domain)) out.push(domain);
+  for (const d of documentDomains(buffer, kinds)) {
+    if (d && !out.includes(d)) out.push(d);
   }
   return out;
 }
@@ -155,6 +153,73 @@ export function templatedLabel(typedPrefix: string, queryPrefix: string, path: s
   return path.startsWith(queryPrefix) ? typedPrefix + path.slice(queryPrefix.length) : path;
 }
 
+// The documents of a YAML buffer, numbered the way the server's
+// validator numbers them ("doc N: ..."), which is the YAML stream's own
+// count: every `---` starts a document, including one holding only
+// comments, except that comments and blank lines before the first `---`
+// open the stream rather than forming a document of their own. Checked
+// against the live validator, not assumed.
+export interface YamlDocument {
+  firstLine: number; // 0-based index of the document's first line
+  lines: string[];
+}
+
+const DOC_SEPARATOR = /^---\s*(#.*)?$/;
+
+export function yamlDocuments(buffer: string): YamlDocument[] {
+  const lines = buffer.split("\n");
+  const docs: YamlDocument[] = [{ firstLine: 0, lines: [] }];
+  for (let i = 0; i < lines.length; i++) {
+    if (DOC_SEPARATOR.test(lines[i])) {
+      docs.push({ firstLine: i + 1, lines: [] });
+    } else {
+      docs[docs.length - 1].lines.push(lines[i]);
+    }
+  }
+  const lead = docs[0].lines.every((l) => /^\s*(#.*)?$/.test(l));
+  if (docs.length > 1 && lead) docs.shift();
+  return docs;
+}
+
+// The domain of each document. The registry keys a kind by apiVersion
+// and kind together: one apiVersion can span domains (TelemetryProfile
+// is telemetry, EnrichmentRule under the same apiVersion is
+// telemetry_enrichment). undefined for a document the registry does not
+// know.
+export function documentDomains(buffer: string, kinds: KindMeta[]): (string | undefined)[] {
+  const byGVK = new Map(kinds.map((k) => [`${k.apiVersion} ${k.kind}`, k.domain]));
+  return yamlDocuments(buffer).map((d) => {
+    const field = (key: string) => {
+      for (const l of d.lines) {
+        const m = new RegExp(`^${key}:\\s*["']?([^\\s"'#]+)`).exec(l);
+        if (m) return m[1];
+      }
+      return undefined;
+    };
+    return byGVK.get(`${field("apiVersion")} ${field("kind")}`);
+  });
+}
+
+// A mixed-kind buffer is validated once per domain, and each call
+// declares only its own domain, so the server reports every document of
+// another domain as undeclared. Those documents are validated by their
+// own domain's call; an issue about one of them is dropped from this
+// call's answer. Issues that name no document (cross-file, bundle) are
+// kept.
+export function issuesForDomain(
+  issues: ValidationIssue[],
+  domain: string,
+  domains: (string | undefined)[],
+): ValidationIssue[] {
+  return issues.filter((issue) => {
+    if (issue.scope !== "current_file") return true;
+    const m = /^doc (\d+):/.exec(issue.message);
+    if (!m) return true;
+    const docDomain = domains[parseInt(m[1], 10)];
+    return docDomain === undefined || docDomain === domain;
+  });
+}
+
 // Decode errors ("field X not found in type Y") report lines relative
 // to the first line after the document's `spec:` key, not the file.
 // Verified empirically: spec: at file line 5, offending field at file
@@ -164,23 +229,9 @@ export function decodeErrorLine(buffer: string, message: string): number | null 
   const dm = /^doc (\d+): .*decode error/.exec(message);
   const lm = /line (\d+):/.exec(message);
   if (!dm || !lm) return null;
-  const docIndex = parseInt(dm[1], 10);
+  const doc = yamlDocuments(buffer)[parseInt(dm[1], 10)];
+  if (!doc) return null;
   const rel = parseInt(lm[1], 10);
-  const lines = buffer.split("\n");
-  let doc = 0;
-  let start = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (/^---\s*$/.test(lines[i])) {
-      doc++;
-      if (doc > docIndex) break;
-      start = i + 1;
-      continue;
-    }
-  }
-  if (doc < docIndex) return null;
-  for (let i = start; i < lines.length; i++) {
-    if (/^---\s*$/.test(lines[i]) && i > start) break;
-    if (/^spec\s*:/.test(lines[i])) return i + 1 + rel; // 1-based file line
-  }
-  return null;
+  const spec = doc.lines.findIndex((l) => /^spec\s*:/.test(l));
+  return spec < 0 ? null : doc.firstLine + spec + 1 + rel; // 1-based file line
 }
