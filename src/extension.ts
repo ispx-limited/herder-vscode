@@ -2,6 +2,8 @@ import * as vscode from "vscode";
 import { HerderClient, MetaStore } from "./api";
 import {
   decodeErrorLine,
+  documentDomains,
+  issuesForDomain,
   issuePosition,
   scriptDomain,
   templatedLabel,
@@ -205,8 +207,11 @@ export function activate(context: vscode.ExtensionContext): void {
     const relPath = vscode.workspace.asRelativePath(doc.uri, false);
     const body = doc.getText();
     let domains: string[];
+    let docDomains: (string | undefined)[] = [];
     if (doc.languageId === "yaml") {
-      domains = yamlDomains(body, await meta.getKinds().catch(() => []));
+      const kinds = await meta.getKinds().catch(() => []);
+      domains = yamlDomains(body, kinds);
+      docDomains = documentDomains(body, kinds);
       if (domains.length === 0) {
         diagnostics.delete(doc.uri); // not a Herder resource file
         return;
@@ -218,7 +223,12 @@ export function activate(context: vscode.ExtensionContext): void {
       const issues: ValidationIssue[] = [];
       for (const domain of domains) {
         const result = await client.validate(domain, body, relPath);
-        issues.push(...result.errors);
+        for (const issue of issuesForDomain(result.errors, domain, docDomains)) {
+          // A cross-file warning comes back from every domain's call.
+          if (!issues.some((i) => i.scope === issue.scope && i.file === issue.file && i.message === issue.message)) {
+            issues.push(issue);
+          }
+        }
       }
       diagnostics.set(doc.uri, issues.map((i) => toDiagnostic(doc, i)));
     } catch (err) {
